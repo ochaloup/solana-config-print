@@ -17,6 +17,9 @@ struct Args {
     /// Optional filter string - only show accounts where keys or data contain this string
     #[arg(short, long)]
     filter: Option<String>,
+
+    #[arg(short, long)]
+    config_program: Option<String>,
 }
 
 #[derive(Debug)]
@@ -48,8 +51,8 @@ impl ConfigAccountData {
     }
 }
 
-fn parse_config_account(pubkey: &Pubkey, account: &Account) -> Option<ConfigAccountData> {
-    if account.owner != solana_config_program::id() {
+fn parse_config_account(pubkey: &Pubkey, account: &Account, solana_config_program: &Pubkey) -> Option<ConfigAccountData> {
+    if account.owner != *solana_config_program {
         return None;
     }
 
@@ -76,9 +79,9 @@ fn parse_config_account(pubkey: &Pubkey, account: &Account) -> Option<ConfigAcco
     })
 }
 
-fn get_config_accounts(rpc_client: &RpcClient) -> Result<Vec<ConfigAccountData>> {
+fn get_config_accounts(rpc_client: &RpcClient, solana_config_program: &Pubkey) -> Result<Vec<ConfigAccountData>> {
     info!("Getting config accounts");
-    let accounts = rpc_client.get_program_accounts(&solana_config_program::id())?;
+    let accounts = rpc_client.get_program_accounts(solana_config_program)?;
 
     let mut config_accounts = Vec::new();
     if accounts.is_empty() {
@@ -86,7 +89,7 @@ fn get_config_accounts(rpc_client: &RpcClient) -> Result<Vec<ConfigAccountData>>
     }
 
     for (pubkey, account) in accounts.iter() {
-        if let Some(config_data) = parse_config_account(pubkey, account) {
+        if let Some(config_data) = parse_config_account(pubkey, account, solana_config_program) {
             config_accounts.push(config_data);
         }
     }
@@ -102,8 +105,13 @@ fn main() -> Result<()> {
     info!("Connecting to RPC: {}", args.rpc_url);
     let client = RpcClient::new_with_commitment(args.rpc_url, CommitmentConfig::confirmed());
 
-    info!("Fetching config accounts from chain...");
-    let accounts = get_config_accounts(&client)?;
+    let solana_config_program = if let Some(ref program_str) = args.config_program {
+        program_str.parse::<Pubkey>()?
+    } else {
+        solana_config_program::id()
+    };
+    info!("Fetching config accounts {} from chain...", solana_config_program);
+    let accounts = get_config_accounts(&client, &solana_config_program)?;
 
     info!("Found {} account(s)", accounts.len());
 
