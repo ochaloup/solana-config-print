@@ -1,99 +1,97 @@
-use anyhow::{bail, Result};
+use anyhow::Result;
 use bincode::deserialize;
 use clap::Parser;
 use log::{info, warn};
-use serde_json::Map;
 use solana_client::rpc_client::RpcClient;
 use solana_config_program::{get_config_data, ConfigKeys};
 use solana_sdk::{account::Account, commitment_config::CommitmentConfig, pubkey::Pubkey};
-use std::collections::HashMap;
 
-/// CLI tool to fetch and filter Solana validator info from the config program
+/// CLI tool to fetch and display Solana config program accounts
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 struct Args {
     /// RPC URL to connect to
-    #[arg(short, long, env = "RPC_URL")]
+    #[arg(short, long, env = "RPC_URL", default_value = "https://api.mainnet-beta.solana.com")]
     rpc_url: String,
 
-    /// Optional filter string - only show validators containing this string in name, url, details, or keybase
+    /// Optional filter string - only show accounts where keys or data contain this string
     #[arg(short, long)]
     filter: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-struct ValidatorInfo {
-    name: Option<String>,
-    url: Option<String>,
-    details: Option<String>,
-    keybase: Option<String>,
+#[derive(Debug)]
+struct ConfigAccountData {
+    account_pubkey: Pubkey,
+    keys: Vec<(Pubkey, bool)>,
+    config_data: Option<String>,
 }
 
-impl ValidatorInfo {
-    fn contains(&self, search: &str) -> bool {
-        let search_lower = search.to_lowercase();
+impl ConfigAccountData {
+    fn matches_filter(&self, filter: &str) -> bool {
+        let filter_lower = filter.to_lowercase();
 
-        self.name.as_ref().map_or(false, |v| v.to_lowercase().contains(&search_lower))
-            || self.url.as_ref().map_or(false, |v| v.to_lowercase().contains(&search_lower))
-            || self.details.as_ref().map_or(false, |v| v.to_lowercase().contains(&search_lower))
-            || self.keybase.as_ref().map_or(false, |v| v.to_lowercase().contains(&search_lower))
-    }
-}
-
-fn extract_json_value(map: &Map<String, serde_json::Value>, key: String) -> Option<String> {
-    map.get(&key).and_then(|v| v.as_str()).map(|s| s.to_string())
-}
-
-fn parse_validator_info(
-    pubkey: &Pubkey,
-    account: &Account,
-) -> Result<(Pubkey, ValidatorInfo)> {
-    if account.owner != solana_config_program::id() {
-        bail!("{} is not a validator info account", pubkey);
-    }
-
-    let key_list: ConfigKeys = deserialize(&account.data)?;
-
-    if !key_list.keys.is_empty() && key_list.keys.contains(&(solana_sdk::config::program::id(), false)) {
-        let (validator_pubkey, _) = key_list.keys[1];
-        let validator_info_string: String = deserialize(get_config_data(&account.data)?)?;
-        let validator_info: Map<_, _> = serde_json::from_str(&validator_info_string)?;
-
-        Ok((
-            validator_pubkey,
-            ValidatorInfo {
-                name: extract_json_value(&validator_info, "name".to_string()),
-                url: extract_json_value(&validator_info, "website".to_string()),
-                details: extract_json_value(&validator_info, "details".to_string()),
-                keybase: extract_json_value(&validator_info, "keybaseUsername".to_string()),
-            },
-        ))
-    } else {
-        bail!("{} could not be parsed as a validator info account", pubkey);
-    }
-}
-
-fn get_validators_info(
-    rpc_client: &RpcClient,
-) -> Result<HashMap<String, ValidatorInfo>> {
-    info!("Getting validator info");
-    let validator_info = rpc_client.get_program_accounts(&solana_config_program::id())?;
-
-    let mut validator_info_map = HashMap::new();
-    if validator_info.is_empty() {
-        println!("No validator info accounts found");
-    }
-
-    for (validator_info_pubkey, validator_info_account) in validator_info.iter() {
-        match parse_validator_info(validator_info_pubkey, validator_info_account) {
-            Ok((validator_pubkey, validator_info)) => {
-                validator_info_map.insert(validator_pubkey.to_string(), validator_info);
+        // Check if any key contains the filter
+        for (key, _) in &self.keys {
+            if key.to_string().to_lowercase().contains(&filter_lower) {
+                return true;
             }
-            Err(err) => warn!("Couldn't parse validator info: {}", err),
+        }
+
+        // Check if config data contains the filter
+        if let Some(data) = &self.config_data {
+            if data.to_lowercase().contains(&filter_lower) {
+                return true;
+            }
+        }
+
+        false
+    }
+}
+
+fn parse_config_account(pubkey: &Pubkey, account: &Account) -> Option<ConfigAccountData> {
+    if account.owner != solana_config_program::id() {
+        return None;
+    }
+
+    let key_list: ConfigKeys = match deserialize(&account.data) {
+        Ok(keys) => keys,
+        Err(e) => {
+            warn!("Failed to deserialize ConfigKeys for {}: {}", pubkey, e);
+            return None;
+        }
+    };
+
+    let config_data = match get_config_data(&account.data) {
+        Ok(data) => match deserialize::<String>(data) {
+            Ok(s) => Some(s),
+            Err(_) => None,
+        },
+        Err(_) => None,
+    };
+
+    Some(ConfigAccountData {
+        account_pubkey: *pubkey,
+        keys: key_list.keys,
+        config_data,
+    })
+}
+
+fn get_config_accounts(rpc_client: &RpcClient) -> Result<Vec<ConfigAccountData>> {
+    info!("Getting config accounts");
+    let accounts = rpc_client.get_program_accounts(&solana_config_program::id())?;
+
+    let mut config_accounts = Vec::new();
+    if accounts.is_empty() {
+        println!("No config accounts found");
+    }
+
+    for (pubkey, account) in accounts.iter() {
+        if let Some(config_data) = parse_config_account(pubkey, account) {
+            config_accounts.push(config_data);
         }
     }
 
-    Ok(validator_info_map)
+    Ok(config_accounts)
 }
 
 fn main() -> Result<()> {
@@ -104,40 +102,37 @@ fn main() -> Result<()> {
     info!("Connecting to RPC: {}", args.rpc_url);
     let client = RpcClient::new_with_commitment(args.rpc_url, CommitmentConfig::confirmed());
 
-    info!("Fetching validator info from chain...");
-    let validators = get_validators_info(&client)?;
+    info!("Fetching config accounts from chain...");
+    let accounts = get_config_accounts(&client)?;
 
-    info!("Found {} validator(s)", validators.len());
+    info!("Found {} account(s)", accounts.len());
 
     // Apply filter if provided
-    let filtered_validators: HashMap<_, _> = if let Some(ref filter_str) = args.filter {
-        info!("Filtering validators containing: '{}'", filter_str);
-        validators
+    let filtered_accounts: Vec<_> = if let Some(ref filter_str) = args.filter {
+        info!("Filtering accounts containing: '{}'", filter_str);
+        accounts
             .into_iter()
-            .filter(|(_, info)| info.contains(filter_str))
+            .filter(|account| account.matches_filter(filter_str))
             .collect()
     } else {
-        validators
+        accounts
     };
 
     // Display results
-    println!("\n{} validator(s) found:", filtered_validators.len());
+    println!("\n{} config account(s) found:", filtered_accounts.len());
     println!("{}", "=".repeat(80));
 
-    for (pubkey, info) in filtered_validators.iter() {
-        println!("\nValidator: {}", pubkey);
-        if let Some(name) = &info.name {
-            println!("  Name:    {}", name);
+    for account in filtered_accounts.iter() {
+        println!("\nAccount: {}", account.account_pubkey);
+        println!("  Keys ({}):", account.keys.len());
+        for (i, (key, signer)) in account.keys.iter().enumerate() {
+            println!("    [{}] {} (signer: {})", i, key, signer);
         }
-        if let Some(url) = &info.url {
-            println!("  URL:     {}", url);
+        if let Some(data) = &account.config_data {
+            println!("  Config Data:");
+            println!("    {}", data);
         }
-        if let Some(keybase) = &info.keybase {
-            println!("  Keybase: {}", keybase);
-        }
-        if let Some(details) = &info.details {
-            println!("  Details: {}", details);
-        }
+        println!();
     }
 
     Ok(())
